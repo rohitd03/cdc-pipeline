@@ -22,12 +22,13 @@ type MessageHandler interface {
 
 // Consumer manages Kafka consumption
 type Consumer struct {
-	reader  *kafka.Reader
-	writer  *kafka.Writer // for DLQ
-	handler MessageHandler
-	metrics *metrics.Metrics
-	logger  *zap.Logger
-	config  *config.KafkaConfig
+	reader     *kafka.Reader
+	writer     *kafka.Writer // for DLQ
+	handler    MessageHandler
+	metrics    *metrics.Metrics
+	logger     *zap.Logger
+	config     *config.KafkaConfig
+	lagMonitor *lagMonitor
 }
 
 // NewConsumer creates a new Kafka consumer
@@ -62,12 +63,13 @@ func NewConsumer(cfg *config.KafkaConfig, handler MessageHandler, metrics *metri
 	}
 
 	return &Consumer{
-		reader:  reader,
-		writer:  writer,
-		handler: handler,
-		metrics: metrics,
-		logger:  logger,
-		config:  cfg,
+		reader:     reader,
+		writer:     writer,
+		handler:    handler,
+		metrics:    metrics,
+		logger:     logger,
+		config:     cfg,
+		lagMonitor: newLagMonitor(cfg.Brokers, cfg.GroupID, cfg.Topic, metrics, logger),
 	}
 }
 
@@ -93,6 +95,8 @@ func (c *Consumer) Start(ctx context.Context) error {
 		zap.String("group_id", c.config.GroupID),
 		zap.Strings("brokers", c.config.Brokers),
 	)
+
+	go c.lagMonitor.run(consumeCtx)
 
 	// Main consumption loop
 	for {
