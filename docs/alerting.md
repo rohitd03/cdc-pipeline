@@ -105,6 +105,7 @@ curl -X POST http://localhost:9093/api/v2/alerts \
 |---|---|---|---|
 | `KafkaConsumerLagHigh` | `kafka_consumer_lag > 1000` for 5m | Warning | Scale consumers or investigate slow processing. Check `kafka_message_processing_duration_seconds`. |
 | `DLQMessagesIncreasing` | DLQ rate > 0 for 2m | Critical | Inspect failed messages in the DLQ topic. Fix deserialization or business logic errors. |
+| `DLQWritesFailing` | Failed DLQ writes (`error_type="dlq_error"`) for 4m | Critical | CDC sync is blocked until the write succeeds. Check that the DLQ topic exists (`make check-kafka`), that Kafka is reachable, and that the message is not too large. |
 | `KafkaProcessingErrorsHigh` | Processing error rate > 10% for 3m | Warning | Check `kafka_processing_errors_total` labels for `error_type`. Investigate downstream services. |
 
 ### Elasticsearch Alerts
