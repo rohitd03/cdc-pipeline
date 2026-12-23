@@ -15,15 +15,36 @@ import (
 	"go.uber.org/zap"
 )
 
+// Bounds for the delay between attempts to write a message to the DLQ.
+const (
+	minDLQBackoff = 100 * time.Millisecond
+	maxDLQBackoff = 30 * time.Second
+)
+
 // MessageHandler defines the interface for processing messages
 type MessageHandler interface {
 	HandleMessage(ctx context.Context, message []byte) error
 }
 
+// messageReader is the subset of kafka.Reader that Consumer needs.
+// Keeping it as an interface makes the consumer unit-testable without a real broker.
+type messageReader interface {
+	FetchMessage(ctx context.Context) (kafka.Message, error)
+	CommitMessages(ctx context.Context, msgs ...kafka.Message) error
+	Stats() kafka.ReaderStats
+	Close() error
+}
+
+// messageWriter is the subset of kafka.Writer that Consumer needs for the DLQ.
+type messageWriter interface {
+	WriteMessages(ctx context.Context, msgs ...kafka.Message) error
+	Close() error
+}
+
 // Consumer manages Kafka consumption
 type Consumer struct {
-	reader     *kafka.Reader
-	writer     *kafka.Writer // for DLQ
+	reader     messageReader
+	writer     messageWriter // for DLQ
 	handler    MessageHandler
 	metrics    *metrics.Metrics
 	logger     *zap.Logger
@@ -117,7 +138,11 @@ func (c *Consumer) Start(ctx context.Context) error {
 	}
 }
 
-// consumeMessage reads and processes a single message
+// consumeMessage reads and processes a single message. It returns without
+// committing only when shutdown interrupts it; otherwise the message has been
+// processed or stored in the DLQ by the time its offset is committed. This must
+// hold before the next fetch, because committing a later message in the
+// partition also commits this one.
 func (c *Consumer) consumeMessage(ctx context.Context) error {
 	msg, err := c.reader.FetchMessage(ctx)
 	if err != nil {
@@ -149,19 +174,34 @@ func (c *Consumer) consumeMessage(ctx context.Context) error {
 	c.metrics.KafkaProcessingDuration.WithLabelValues(msg.Topic).Observe(time.Since(start).Seconds())
 
 	if err != nil {
+		// A failure caused by shutdown says nothing about the message itself, so
+		// leave it uncommitted to be redelivered on restart.
+		if ctx.Err() != nil {
+			c.logger.Info("shutdown interrupted message processing, offset not committed",
+				zap.Error(err),
+				zap.Int("partition", msg.Partition),
+				zap.Int64("offset", msg.Offset),
+			)
+			return ctx.Err()
+		}
+
 		c.logger.Error("failed to process message after retries",
 			zap.Error(err),
 			zap.Int64("offset", msg.Offset),
 		)
 
-		// Send to DLQ
-		if dlqErr := c.sendToDLQ(ctx, msg, err); dlqErr != nil {
-			c.logger.Error("failed to send message to DLQ", zap.Error(dlqErr))
-		}
-
 		c.metrics.KafkaProcessingErrors.WithLabelValues(c.config.Topic, "processing_error").Inc()
 
-		// Commit offset even on error to avoid reprocessing
+		// Blocks until the message is in the DLQ; fails only on shutdown
+		if dlqErr := c.sendToDLQWithRetry(ctx, msg, err); dlqErr != nil {
+			c.logger.Warn("shutdown interrupted DLQ write, offset not committed",
+				zap.Int("partition", msg.Partition),
+				zap.Int64("offset", msg.Offset),
+			)
+			return dlqErr
+		}
+
+		// The message is safely in the DLQ, so commit to avoid reprocessing
 		if commitErr := c.reader.CommitMessages(ctx, msg); commitErr != nil {
 			c.logger.Error("failed to commit offset", zap.Error(commitErr))
 			return fmt.Errorf("failed to commit offset: %w", commitErr)
@@ -179,7 +219,8 @@ func (c *Consumer) consumeMessage(ctx context.Context) error {
 	return nil
 }
 
-// processWithRetry attempts to process a message with exponential backoff
+// processWithRetry attempts to process a message with exponential backoff.
+// It stops early if ctx is cancelled.
 func (c *Consumer) processWithRetry(ctx context.Context, message []byte) error {
 	var lastErr error
 
@@ -191,7 +232,9 @@ func (c *Consumer) processWithRetry(ctx context.Context, message []byte) error {
 				zap.Int("attempt", attempt),
 				zap.Duration("backoff", backoff),
 			)
-			time.Sleep(backoff)
+			if err := sleepContext(ctx, backoff); err != nil {
+				return err
+			}
 		}
 
 		err := c.handler.HandleMessage(ctx, message)
@@ -205,9 +248,58 @@ func (c *Consumer) processWithRetry(ctx context.Context, message []byte) error {
 			zap.Int("attempt", attempt+1),
 			zap.Int("max_retries", c.config.MaxRetries),
 		)
+
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 	}
 
 	return fmt.Errorf("max retries exceeded: %w", lastErr)
+}
+
+// sendToDLQWithRetry writes msg to the DLQ, retrying with capped exponential
+// backoff until it succeeds. It returns an error only when ctx is cancelled.
+func (c *Consumer) sendToDLQWithRetry(ctx context.Context, msg kafka.Message, processingErr error) error {
+	backoff := max(time.Duration(c.config.RetryBaseMs)*time.Millisecond, minDLQBackoff)
+
+	for attempt := 1; ; attempt++ {
+		err := c.sendToDLQ(ctx, msg, processingErr)
+		if err == nil {
+			return nil
+		}
+
+		backoff = min(backoff, maxDLQBackoff)
+		c.metrics.KafkaProcessingErrors.WithLabelValues(c.config.Topic, "dlq_error").Inc()
+		c.logger.Error("failed to send message to DLQ",
+			zap.Error(err),
+			zap.Int("attempt", attempt),
+			zap.Duration("backoff", backoff),
+			zap.Int("partition", msg.Partition),
+			zap.Int64("offset", msg.Offset),
+		)
+
+		if err := sleepContext(ctx, backoff); err != nil {
+			return err
+		}
+		backoff *= 2
+	}
+}
+
+// sleepContext waits for d, returning ctx.Err() immediately if ctx is cancelled.
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // sendToDLQ sends a failed message to the dead letter queue
