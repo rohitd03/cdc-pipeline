@@ -75,6 +75,10 @@ func NewConsumer(cfg *config.KafkaConfig, handler MessageHandler, metrics *metri
 		Addr:     kafka.TCP(cfg.Brokers...),
 		Topic:    cfg.DLQTopic,
 		Balancer: &kafka.LeastBytes{},
+		// Offsets are committed once a DLQ write succeeds, so wait for Kafka to
+		// confirm it. The default (RequireNone) reports success even if the
+		// broker rejects the message.
+		RequiredAcks: kafka.RequireAll,
 		Logger: kafka.LoggerFunc(func(msg string, args ...interface{}) {
 			logger.Debug(fmt.Sprintf(msg, args...))
 		}),

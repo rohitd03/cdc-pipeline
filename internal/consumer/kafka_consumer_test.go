@@ -296,3 +296,19 @@ func TestConsumer_ShutdownDuringDLQWrite_DoesNotCommit(t *testing.T) {
 	assert.Equal(t, int64(0), reader.committedOffset())
 	assert.Equal(t, 1, reader.fetchCount())
 }
+
+func TestNewConsumer_DLQWriterWaitsForAcks(t *testing.T) {
+	cfg := &config.KafkaConfig{
+		Brokers:  []string{"127.0.0.1:1"}, // nothing listens here
+		GroupID:  "test-group",
+		Topic:    "test-topic",
+		DLQTopic: "test-topic.dlq",
+	}
+	c := NewConsumer(cfg, rejectBadHandler{}, metrics.NewMetrics(), zap.NewNop())
+	t.Cleanup(func() { _ = c.Close() })
+
+	writer, ok := c.writer.(*kafka.Writer)
+	require.True(t, ok)
+	assert.Equal(t, kafka.RequireAll, writer.RequiredAcks,
+		"without acks a rejected DLQ write looks successful and the message is lost")
+}
