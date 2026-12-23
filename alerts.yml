@@ -63,6 +63,18 @@ groups:
           summary: "Messages are being sent to the Dead Letter Queue"
           description: "DLQ is receiving new messages at {{ $value | humanize }} msg/s. Processing failures are occurring — inspect kafka_processing_errors_total for root cause."
 
+      # The consumer retries a failed DLQ write until it succeeds, so while this
+      # fires no CDC events reach Elasticsearch. Retries can be over 30s apart,
+      # hence the 3m window; "for" is longer so a brief blip does not page.
+      - alert: DLQWritesFailing
+        expr: sum by (topic) (rate(kafka_processing_errors_total{error_type="dlq_error"}[3m])) > 0
+        for: 4m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Dead Letter Queue writes are failing and CDC sync is blocked"
+          description: "The consumer for topic {{ $labels.topic }} cannot store a failed message in the DLQ and will not move past it. Check that the DLQ topic exists, that Kafka is reachable, and that the message is not too large."
+
       - alert: KafkaProcessingErrorsHigh
         expr: |
           sum(rate(kafka_processing_errors_total[3m]))

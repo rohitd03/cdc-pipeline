@@ -31,6 +31,13 @@ func NewDebeziumHandler(esRepo elasticsearch.OrderRepository, metrics *metrics.M
 
 // HandleMessage processes a Debezium event message
 func (h *DebeziumHandler) HandleMessage(ctx context.Context, messageBytes []byte) error {
+	// Debezium follows each delete with a tombstone (null value) for log compaction.
+	// The delete event itself has already been handled, so there is nothing to do.
+	if len(messageBytes) == 0 {
+		h.logger.Debug("skipping tombstone message")
+		return nil
+	}
+
 	start := time.Now()
 
 	// Parse flat Debezium event (schemas.enable=false — no "payload" wrapper)

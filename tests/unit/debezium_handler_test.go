@@ -342,3 +342,40 @@ func TestDebeziumHandler_HandleMalformedJSON(t *testing.T) {
 
 	assert.Error(t, err)
 }
+
+func TestDebeziumHandler_HandleNullOrEmptyMessage(t *testing.T) {
+	tests := []struct {
+		name    string
+		message []byte
+	}{
+		{name: "null value (Kafka tombstone)", message: nil},
+		{name: "empty value", message: []byte{}},
+		{name: "JSON null", message: []byte("null")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockRepo := new(MockOrderRepository) // no expectations: any call panics
+			handler := consumer.NewDebeziumHandler(mockRepo, metrics.NewMetrics(), zap.NewNop())
+
+			err := handler.HandleMessage(context.Background(), tt.message)
+
+			assert.NoError(t, err)
+			assert.Empty(t, mockRepo.Calls, "must not call Elasticsearch")
+		})
+	}
+}
+
+func TestDebeziumHandler_HandleInvalidJSON(t *testing.T) {
+	for _, message := range []string{" ", "nul", "{", `"text"`, "[]"} {
+		t.Run(message, func(t *testing.T) {
+			mockRepo := new(MockOrderRepository)
+			handler := consumer.NewDebeziumHandler(mockRepo, metrics.NewMetrics(), zap.NewNop())
+
+			err := handler.HandleMessage(context.Background(), []byte(message))
+
+			assert.Error(t, err)
+			assert.Empty(t, mockRepo.Calls, "must not call Elasticsearch")
+		})
+	}
+}

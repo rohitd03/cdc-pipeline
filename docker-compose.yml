@@ -33,6 +33,7 @@ services:
   kafka:
     image: confluentinc/cp-kafka:7.5.0
     container_name: cdc-kafka
+    restart: on-failure # exits if it loses Zookeeper while starting up
     depends_on:
       - zookeeper
     ports:
@@ -55,12 +56,38 @@ services:
     networks:
       - cdc-network
 
+  # One-shot job: creates the DLQ topic, then exits. The consumer blocks on a
+  # failed message until its DLQ write succeeds, so the topic must exist first.
+  kafka-init:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: cdc-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    command:
+      - kafka-topics
+      - --bootstrap-server
+      - kafka:29092
+      - --create
+      - --if-not-exists
+      - --topic
+      - postgres.public.orders.dlq
+      - --partitions
+      - "1"
+      - --replication-factor
+      - "1"
+    networks:
+      - cdc-network
+
   kafka-connect:
     image: debezium/connect:2.5
     container_name: cdc-kafka-connect
+    restart: on-failure
     depends_on:
-      - kafka
-      - postgres
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
     ports:
       - "8083:8083"
     environment:
@@ -177,6 +204,8 @@ services:
         condition: service_healthy
       kafka:
         condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
       elasticsearch:
         condition: service_healthy
     ports:
