@@ -61,6 +61,7 @@ services:
   kafka-init:
     image: confluentinc/cp-kafka:7.5.0
     container_name: cdc-kafka-init
+    restart: on-failure # topic creation can time out while Kafka is still busy
     depends_on:
       kafka:
         condition: service_healthy
